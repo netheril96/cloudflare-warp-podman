@@ -7,7 +7,7 @@ LABEL org.opencontainers.image.source="https://github.com/netheril96/cloudflare-
       org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl gnupg && \
+    apt-get install -y --no-install-recommends ca-certificates curl gnupg python3 && \
     . /etc/os-release && \
     install -d -m 0755 /usr/share/keyrings && \
     curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | \
@@ -19,10 +19,10 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends cloudflare-mesh && \
     rm -rf /var/lib/apt/lists/* /root/.gnupg
 
-COPY --chmod=0644 scripts/warp-lib.sh /usr/local/lib/warp/warp-lib.sh
-COPY --chmod=0755 scripts/warp-run.sh /usr/local/lib/warp/warp-run.sh
-COPY --chmod=0755 scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
-COPY --chmod=0755 scripts/healthcheck.sh /usr/local/bin/healthcheck.sh
+COPY --chmod=0644 warp_proxy/*.py /usr/local/lib/warp/warp_proxy/
+COPY --chmod=0755 scripts/warp-run /usr/local/lib/warp/warp-run
+COPY --chmod=0755 scripts/warp-entrypoint /usr/local/bin/warp-entrypoint
+COPY --chmod=0755 scripts/warp-healthcheck /usr/local/bin/warp-healthcheck
 
 ENV WARP_PROXY_PORT=40000
 
@@ -31,9 +31,9 @@ EXPOSE 40000/tcp
 VOLUME ["/var/lib/cloudflare-warp"]
 
 # `podman build --format docker` preserves HEALTHCHECK metadata; Podman's default
-# `--format oci` drops HEALTHCHECK, so OCI users can pass /usr/local/bin/healthcheck.sh
+# `--format oci` drops HEALTHCHECK, so OCI users can pass /usr/local/bin/warp-healthcheck
 # via `--health-cmd` or Quadlet `HealthCmd=`.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["/usr/local/bin/healthcheck.sh"]
+    CMD ["/usr/local/bin/warp-healthcheck"]
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/warp-entrypoint"]

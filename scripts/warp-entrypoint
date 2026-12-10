@@ -1,0 +1,22 @@
+#!/usr/bin/python3 -I
+"""Container entrypoint launcher resolving warp_proxy in isolated mode."""
+
+from pathlib import Path
+import sys
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_PKG_ROOT = next(
+    (candidate for candidate in (_SCRIPT_DIR, _SCRIPT_DIR.parent) if (candidate / "warp_proxy").is_dir()),
+    Path("/usr/local/lib/warp"),
+)
+sys.path.insert(0, str(_PKG_ROOT))
+
+from warp_proxy.cli import main  # noqa: E402
+
+_LOCAL_RUN_SCRIPT = _SCRIPT_DIR / "warp-run"
+_RUN_SCRIPT = (
+    _LOCAL_RUN_SCRIPT if _LOCAL_RUN_SCRIPT.is_file() else Path("/usr/local/lib/warp/warp-run")
+)
+
+if __name__ == "__main__":
+    raise SystemExit(main(["entrypoint"], run_script_path=str(_RUN_SCRIPT)))

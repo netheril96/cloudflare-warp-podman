@@ -50,7 +50,7 @@ podman run -d \
   --cap-add=NET_ADMIN \
   --security-opt=no-new-privileges \
   --sysctl net.ipv4.conf.all.route_localnet=1 \
-  --health-cmd=/usr/local/bin/healthcheck.sh \
+  --health-cmd=/usr/local/bin/warp-healthcheck \
   --health-interval=30s \
   --health-timeout=5s \
   --health-start-period=15s \
@@ -76,7 +76,7 @@ NoNewPrivileges=true
 Sysctl=net.ipv4.conf.all.route_localnet=1
 PublishPort=127.0.0.1:40000:40000
 Volume=warp-data:/var/lib/cloudflare-warp
-HealthCmd=/usr/local/bin/healthcheck.sh
+HealthCmd=/usr/local/bin/warp-healthcheck
 HealthInterval=30s
 HealthTimeout=5s
 HealthStartPeriod=15s
@@ -107,7 +107,7 @@ systemctl --user start warp-proxy.service
 ## Security Model
 
 - **Loopback host binding**: `warp-svc` exposes an **unauthenticated** SOCKS5 proxy. Always publish to `127.0.0.1:<host_port>:<container_port>` (never `0.0.0.0:...`) unless access is intentionally restricted on an isolated internal Podman bridge network.
-- **Minimal runtime capabilities**: `CAP_NET_ADMIN` is used strictly during `entrypoint.sh` to load the `ip nat` `nftables` rules. `capsh --no-new-privs --caps=""` clears `CapPrm`, `CapEff`, `CapInh`, and `CapAmb` to `0` and sets `NoNewPrivs=1` before running `warp-run.sh`, `warp-cli`, and `warp-svc`, preventing UID `0` from regaining `CAP_NET_ADMIN` even though `/bin/warp-svc` carries file capability xattrs.
+- **Minimal runtime capabilities**: `CAP_NET_ADMIN` is used strictly during `/usr/local/bin/warp-entrypoint` to load the `ip nat` `nftables` rules. `capsh --no-new-privs --caps=""` clears `CapPrm`, `CapEff`, `CapInh`, and `CapAmb` to `0` and sets `NoNewPrivs=1` before running `/usr/local/lib/warp/warp-run`, `warp-cli`, and `warp-svc`, preventing UID `0` from regaining `CAP_NET_ADMIN` even though `/bin/warp-svc` carries file capability xattrs.
 
 ## Manual GHCR Push
 
@@ -122,8 +122,8 @@ podman push ghcr.io/netheril96/cloudflare-warp-podman:latest
 ### Tier 1 — Offline Unit Tests
 
 ```sh
-sh -n scripts/*.sh tests/*.sh
-REQUIRE_NFT_CHECK=1 ./tests/test_warp_lib.sh
+python3 -B -c 'import pathlib; [compile(p.read_bytes(), str(p), "exec") for p in sorted([*pathlib.Path("warp_proxy").glob("*.py"), *pathlib.Path("scripts").glob("warp-*"), *pathlib.Path("tests").rglob("*.py")])]'
+REQUIRE_NFT_CHECK=1 python3 -B -m unittest discover -s tests/unit -v
 ```
 
 ### Tier 2 — Live Host Podman Integration Tests
@@ -131,10 +131,14 @@ REQUIRE_NFT_CHECK=1 ./tests/test_warp_lib.sh
 Requires rootless Podman, host `curl`, and outbound network connectivity to Cloudflare (`debian:trixie-slim` build + live WARP registration/tunnel):
 
 ```sh
-./tests/test_integration.sh
+python3 -B -m unittest discover -s tests/integration -v
 ```
 
-Pass an existing built image tag as `./tests/test_integration.sh <image>` (or `IMAGE_TAG=<image> ./tests/test_integration.sh`) to test an already-built tag without rebuilding.
+Pass `IMAGE_TAG=<image>` to test an already-built tag without rebuilding (or add `FORCE_BUILD=1` to force a fresh build of `IMAGE_TAG`):
+
+```sh
+IMAGE_TAG=localhost/cloudflare-warp-podman:latest python3 -B -m unittest discover -s tests/integration -v
+```
 
 ## License
 

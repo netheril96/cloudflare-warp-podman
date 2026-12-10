@@ -29,6 +29,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Install nftables
         run: |
           sudo apt-get update
@@ -40,11 +45,15 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
 
-      - name: Check POSIX shell syntax
-        run: sh -n scripts/*.sh tests/*.sh
+      - name: Check Python syntax
+        run: >
+          python3 -B -c 'import pathlib; [compile(p.read_bytes(), str(p), "exec")
+          for p in sorted([*pathlib.Path("warp_proxy").glob("*.py"),
+          *pathlib.Path("scripts").glob("warp-*"),
+          *pathlib.Path("tests").rglob("*.py")])]'
 
       - name: Run Tier 1 unit tests with mandatory nft syntax check
-        run: REQUIRE_NFT_CHECK=1 ./tests/test_warp_lib.sh
+        run: REQUIRE_NFT_CHECK=1 python3 -B -m unittest discover -s tests/unit -v
 
   build:
     needs: test
@@ -54,6 +63,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
 
       - name: Compute image metadata
         env:
@@ -78,21 +92,14 @@ jobs:
 
       - name: Verify HEALTHCHECK metadata in podman inspect JSON
         run: |
-          inspect_json=$(podman inspect "${IMAGE}:build")
-          hc_test=$(printf '%s\n' "$inspect_json" | awk '
-            done { next }
-            /"Healthcheck"[ \t]*:[ \t]*\{/ { in_hc=1; next }
-            in_hc && /"Test"[ \t]*:[ \t]*\[/ { in_test=1; print; next }
-            in_test { print; if (/\]/) { in_test=0; in_hc=0; done=1 }; next }
-            in_hc && /^[ \t]*\}/ { in_hc=0 }
-          ')
-          case "$hc_test" in
-            *'"/usr/local/bin/healthcheck.sh"'*) ;;
-            *)
-              echo "Missing Healthcheck.Test (/usr/local/bin/healthcheck.sh) in podman inspect output: $hc_test" >&2
-              exit 1
-              ;;
-          esac
+          podman inspect "${IMAGE}:build" | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          hc = data[0].get("Healthcheck") or (data[0].get("Config") or {}).get("Healthcheck") or {}
+          test_cmd = hc.get("Test", [])
+          if "/usr/local/bin/warp-healthcheck" not in test_cmd:
+              sys.exit(f"Missing Healthcheck.Test (/usr/local/bin/warp-healthcheck) in podman inspect output: {test_cmd!r}")
+          '
 
       - name: Verify offline ingress validation rejects invalid WARP_PROXY_PORT
         run: |
