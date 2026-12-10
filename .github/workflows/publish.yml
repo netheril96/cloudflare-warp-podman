@@ -1,0 +1,197 @@
+name: Build and Publish
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install nftables
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables
+
+      - name: Allow unprivileged user namespaces if AppArmor-restricted
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = "1" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Check POSIX shell syntax
+        run: sh -n scripts/*.sh tests/*.sh
+
+      - name: Run Tier 1 unit tests with mandatory nft syntax check
+        run: REQUIRE_NFT_CHECK=1 ./tests/test_warp_lib.sh
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image metadata
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          owner_lc="${REPO_OWNER,,}"
+          if [[ ! "$owner_lc" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+            echo "Invalid repository owner: '$owner_lc'" >&2
+            exit 1
+          fi
+          printf 'IMAGE=ghcr.io/%s/cloudflare-warp-podman\n' "$owner_lc" >> "$GITHUB_ENV"
+          printf 'REVISION=%s\n' "$COMMIT_SHA" >> "$GITHUB_ENV"
+          printf 'CREATED=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Build container image with Docker-format HEALTHCHECK
+        run: |
+          podman build --format docker \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            --label "org.opencontainers.image.created=${CREATED}" \
+            -t "${IMAGE}:build" .
+
+      - name: Verify HEALTHCHECK metadata in podman inspect JSON
+        run: |
+          inspect_json=$(podman inspect "${IMAGE}:build")
+          hc_test=$(printf '%s\n' "$inspect_json" | awk '
+            done { next }
+            /"Healthcheck"[ \t]*:[ \t]*\{/ { in_hc=1; next }
+            in_hc && /"Test"[ \t]*:[ \t]*\[/ { in_test=1; print; next }
+            in_test { print; if (/\]/) { in_test=0; in_hc=0; done=1 }; next }
+            in_hc && /^[ \t]*\}/ { in_hc=0 }
+          ')
+          case "$hc_test" in
+            *'"/usr/local/bin/healthcheck.sh"'*) ;;
+            *)
+              echo "Missing Healthcheck.Test (/usr/local/bin/healthcheck.sh) in podman inspect output: $hc_test" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Verify offline ingress validation rejects invalid WARP_PROXY_PORT
+        run: |
+          set +e
+          err_out=$(podman run --rm -e WARP_PROXY_PORT=80 "${IMAGE}:build" 2>&1)
+          rc=$?
+          set -e
+          echo "$err_out"
+          if [ "$rc" -eq 0 ]; then
+            echo "Expected non-zero exit for WARP_PROXY_PORT=80" >&2
+            exit 1
+          fi
+          case "$err_out" in
+            *"WARP_PROXY_PORT"*"1024..=65535"*|*"1024..=65535"*"WARP_PROXY_PORT"*) ;;
+            *)
+              echo "Unexpected diagnostic for WARP_PROXY_PORT=80: $err_out" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Save verified image archive
+        if: github.event_name != 'pull_request'
+        run: podman save -o warp-image.tar "${IMAGE}:build"
+
+      - name: Upload image artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: warp-image
+          path: warp-image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download verified image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: warp-image
+
+      - name: Load verified image and publish to GHCR
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          owner_lc="${REPO_OWNER,,}"
+          image="ghcr.io/${owner_lc}/cloudflare-warp-podman"
+
+          load_out=$(podman load -i warp-image.tar)
+          echo "$load_out"
+          loaded_ref=$(printf '%s\n' "$load_out" | awk '
+            !found && /^Loaded image[^:]*: / {
+              sub(/^Loaded image[^:]*: /, "")
+              sub(/\r$/, "")
+              print
+              found=1
+            }
+          ')
+          if [ -z "$loaded_ref" ] && podman image exists "${image}:build"; then
+            loaded_ref="${image}:build"
+          fi
+          if [ -z "$loaded_ref" ] || ! podman image exists "$loaded_ref"; then
+            echo "Failed to resolve loaded image from podman load output" >&2
+            exit 1
+          fi
+
+          short_sha="${COMMIT_SHA:0:7}"
+          if [ "${#short_sha}" -ne 7 ]; then
+            echo "Invalid COMMIT_SHA: '$COMMIT_SHA'" >&2
+            exit 1
+          fi
+
+          tags=("${image}:sha-${short_sha}")
+          if [ "$REF" = "refs/heads/main" ]; then
+            tags+=("${image}:latest")
+          fi
+          if [ "$REF_TYPE" = "tag" ]; then
+            if [[ ! "$REF_NAME" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "Invalid OCI tag name: '$REF_NAME'" >&2
+              exit 1
+            fi
+            tags+=("${image}:${REF_NAME}")
+          fi
+
+          printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+
+          for target in "${tags[@]}"; do
+            podman tag "$loaded_ref" "$target"
+            podman push "$target"
+          done
