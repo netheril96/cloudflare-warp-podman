@@ -103,6 +103,7 @@ systemctl --user start warp-proxy.service
 | `WARP_PROXY_PORT` | `40000` | Integer `1024..=65535`, no leading zeros | Container SOCKS5 proxy port (`127.0.0.1:<port>` + `nft` DNAT) |
 | `WARP_IPC_TIMEOUT_SECS` | `15` | Integer `>= 1`, no leading zeros | Max seconds to wait for `/run/cloudflare-warp/warp_service` |
 | `WARP_CONNECT_TIMEOUT_SECS` | `30` | Integer `>= 1`, no leading zeros | Max seconds to wait for initial `Connected` status on startup |
+| `WARP_LOG_LEVEL` | `warn` | `trace` \| `debug` \| `info` \| `warn` \| `error` \| `off` (case-insensitive) | Minimum `warp-svc` log level emitted to stdout; suppresses `DEBUG`/`INFO` chatter by default and suppresses D-Bus logs completely |
 
 ## Security Model
 

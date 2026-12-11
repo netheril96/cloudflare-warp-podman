@@ -24,7 +24,8 @@ COPY --chmod=0755 scripts/warp-run /usr/local/lib/warp/warp-run
 COPY --chmod=0755 scripts/warp-entrypoint /usr/local/bin/warp-entrypoint
 COPY --chmod=0755 scripts/warp-healthcheck /usr/local/bin/warp-healthcheck
 
-ENV WARP_PROXY_PORT=40000
+ENV WARP_PROXY_PORT=40000 \
+    WARP_LOG_LEVEL=warn
 
 EXPOSE 40000/tcp
 

@@ -16,6 +16,17 @@ MAX_PROXY_PORT = 65535
 MIN_TCP_PORT = 1
 
 _POSITIVE_INT_RE = re.compile(r"[1-9][0-9]*", re.ASCII)
+_LOG_LEVEL_RE = re.compile(r"[A-Za-z]+", re.ASCII)
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]", re.ASCII)
+_TRACING_HEADER_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z"
+    r"[ \t]+(TRACE|DEBUG|INFO|WARN|ERROR)(?:[ \t]+(.*)|$)",
+    re.ASCII,
+)
+_DBUS_LOG_RE = re.compile(
+    r"(?:network_info::linux::power_notifier\b|(?<![a-z0-9])d-?bus(?![a-z0-9]))",
+    re.IGNORECASE | re.ASCII,
+)
 _MODE_LINE_RE = re.compile(r"[ \t]*(?:\([^)]*\)[ \t]+)?Mode:(.*)", re.ASCII)
 _MODE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+-]*", re.ASCII)
 _STATUS_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]*", re.ASCII)
@@ -27,6 +38,30 @@ class ConfigError(ValueError):
 
 class PreconditionError(RuntimeError):
     """Raised when container preconditions or runtime invariants fail."""
+
+
+class LogLevel(StrEnum):
+    """Supported minimum log levels for filtered warp-svc stdout output."""
+
+    TRACE = "trace"
+    DEBUG = "debug"
+    INFO = "info"
+    WARN = "warn"
+    ERROR = "error"
+    OFF = "off"
+
+
+DEFAULT_LOG_LEVEL = LogLevel.WARN
+
+_LOG_LEVEL_BY_NAME: dict[str, LogLevel] = {level.value: level for level in LogLevel}
+_LOG_LEVEL_RANKS: dict[LogLevel, int] = {
+    LogLevel.TRACE: 10,
+    LogLevel.DEBUG: 20,
+    LogLevel.INFO: 30,
+    LogLevel.WARN: 40,
+    LogLevel.ERROR: 50,
+    LogLevel.OFF: 60,
+}
 
 
 class Action(StrEnum):
@@ -45,6 +80,7 @@ class RuntimeConfig:
     proxy_port: int
     ipc_timeout_secs: int
     connect_timeout_secs: int
+    log_level: LogLevel = DEFAULT_LOG_LEVEL
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +126,11 @@ def _positive_int_error(name: str, value: object) -> ConfigError:
     )
 
 
+def _log_level_error(value: object) -> ConfigError:
+    valid_names = ", ".join(level.value for level in LogLevel)
+    return ConfigError(f"invalid WARP_LOG_LEVEL {_safe_repr(value)}: expected one of {valid_names}")
+
+
 def validate_proxy_port(port: int) -> int:
     """Validate an integer proxy port in 1024..=65535 (rejecting bool and non-int)."""
     if isinstance(port, bool) or not isinstance(port, int) or not (MIN_PROXY_PORT <= port <= MAX_PROXY_PORT):
@@ -127,6 +168,23 @@ def parse_positive_int(name: str, raw: str) -> int:
     return validate_positive_int(name, value)
 
 
+def parse_log_level(raw: str) -> LogLevel:
+    """Parse a case-insensitive ASCII WARP_LOG_LEVEL name."""
+    if not isinstance(raw, str) or _LOG_LEVEL_RE.fullmatch(raw) is None:
+        raise _log_level_error(raw)
+    level = _LOG_LEVEL_BY_NAME.get(raw.lower())
+    if level is None:
+        raise _log_level_error(raw)
+    return level
+
+
+def validate_log_level(level: LogLevel | str) -> LogLevel:
+    """Validate a LogLevel enum value or canonical ASCII log level string."""
+    if isinstance(level, LogLevel):
+        return level
+    return parse_log_level(level)
+
+
 def parse_config_from_env(env: Mapping[str, str]) -> RuntimeConfig:
     """Parse and validate RuntimeConfig from an environment mapping."""
     return RuntimeConfig(
@@ -139,6 +197,7 @@ def parse_config_from_env(env: Mapping[str, str]) -> RuntimeConfig:
             "WARP_CONNECT_TIMEOUT_SECS",
             env.get("WARP_CONNECT_TIMEOUT_SECS", DEFAULT_CONNECT_TIMEOUT_SECS),
         ),
+        log_level=parse_log_level(env.get("WARP_LOG_LEVEL", DEFAULT_LOG_LEVEL.value)),
     )
 
 
@@ -290,3 +349,49 @@ def normalize_wait_returncode(rc: int) -> int:
     if rc < 0:
         return 128 + (-rc)
     return rc
+
+
+def _strip_trailing_newline(line: str) -> str:
+    if line.endswith("\r\n"):
+        return line[:-2]
+    if line.endswith("\n"):
+        return line[:-1]
+    return line
+
+
+def _is_dbus_log(text: str) -> bool:
+    """Return True if log text references D-Bus or Linux power_notifier."""
+    return _DBUS_LOG_RE.search(text) is not None
+
+
+class WarpSvcLogFilter:
+    """Pure stateful multi-line filter suppressing D-Bus chatter and below-threshold logs."""
+
+    def __init__(self, min_level: LogLevel = DEFAULT_LOG_LEVEL) -> None:
+        self._min_level = validate_log_level(min_level)
+        self._min_rank = _LOG_LEVEL_RANKS[self._min_level]
+        self._emitting = self._min_level != LogLevel.OFF
+
+    @property
+    def min_level(self) -> LogLevel:
+        """Configured minimum tracing level."""
+        return self._min_level
+
+    def should_emit_line(self, line: str) -> bool:
+        """Return True when the given log line should be forwarded to container stdout."""
+        if self._min_level == LogLevel.OFF:
+            self._emitting = False
+            return False
+
+        stripped = _strip_trailing_newline(line)
+        clean = _ANSI_CSI_RE.sub("", stripped)
+        matched = _TRACING_HEADER_RE.fullmatch(clean)
+        if matched is not None:
+            level = _LOG_LEVEL_BY_NAME[matched.group(1).lower()]
+            rest = matched.group(2) or ""
+            self._emitting = (not _is_dbus_log(rest)) and (
+                _LOG_LEVEL_RANKS[level] >= self._min_rank
+            )
+            return self._emitting
+
+        return self._emitting and (not _is_dbus_log(clean))

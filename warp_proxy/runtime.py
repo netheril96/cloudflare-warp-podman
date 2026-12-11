@@ -7,15 +7,19 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, NoReturn, Protocol, TextIO, runtime_checkable
 
 from warp_proxy.core import (
+    DEFAULT_LOG_LEVEL,
     DEFAULT_PROXY_PORT,
     Action,
+    LogLevel,
     ModeState,
     PreconditionError,
     UnknownMode,
+    WarpSvcLogFilter,
     build_nft_ruleset,
     decide_setup_actions,
     has_loopback_listener,
@@ -24,6 +28,7 @@ from warp_proxy.core import (
     parse_proxy_port,
     parse_warp_mode_port,
     parse_warp_status,
+    validate_log_level,
     validate_positive_int,
     validate_proxy_port,
     verify_dropped_privileges_text,
@@ -38,6 +43,7 @@ PROC_SELF_STATUS = "/proc/self/status"
 
 IPC_POLL_INTERVAL_SECS = 0.1
 CONNECT_POLL_INTERVAL_SECS = 0.5
+_FORWARDER_JOIN_TIMEOUT_SECS = 2.0
 # Guard monotonic deadlines against IEEE-754 float accumulation (e.g. 10 * 0.1 < 1.0) triggering an extra sleep.
 _DEADLINE_EPSILON = 1e-6
 _DAEMON_CONNECT_ERR = "Unable to connect to the CloudflareWARP daemon"
@@ -52,8 +58,19 @@ class CommandResult:
     stderr: str
 
 
+class _TextLineStream(Protocol):
+    """Minimal text line stream interface matching subprocess.Popen.stdout and io.StringIO."""
+
+    def readline(self) -> str: ...
+
+    def close(self) -> None: ...
+
+
 class ProcessHandle(Protocol):
     """Minimal child process interface needed for supervision and RAII cleanup."""
+
+    @property
+    def stdout(self) -> _TextLineStream | None: ...
 
     def poll(self) -> int | None: ...
 
@@ -94,7 +111,7 @@ class SupervisorOps(Protocol):
 
     def is_socket(self, path: str) -> bool: ...
 
-    def popen_cmd(self, argv: Sequence[str]) -> ProcessHandle: ...
+    def popen_cmd(self, argv: Sequence[str], *, pipe_stdout: bool = False) -> ProcessHandle: ...
 
     def run_cmd(
         self,
@@ -109,6 +126,8 @@ class SupervisorOps(Protocol):
     def monotonic(self) -> float: ...
 
     def sleep(self, seconds: float) -> None: ...
+
+    def write_stdout(self, text: str) -> None: ...
 
     def emit_stderr(self, message: str) -> None: ...
 
@@ -131,7 +150,13 @@ class HealthcheckOps(Protocol):
 class RealSystemOps:
     """Production OS collaborator implementing EntrypointOps, SupervisorOps, and HealthcheckOps."""
 
-    def __init__(self, *, stderr: TextIO | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        stdout: TextIO | None = None,
+        stderr: TextIO | None = None,
+    ) -> None:
+        self._stdout = stdout
         self._stderr = stderr
 
     @property
@@ -144,8 +169,22 @@ class RealSystemOps:
     def is_socket(self, path: str) -> bool:
         return Path(path).is_socket()
 
-    def popen_cmd(self, argv: Sequence[str]) -> ProcessHandle:
-        return subprocess.Popen(list(argv))
+    def popen_cmd(self, argv: Sequence[str], *, pipe_stdout: bool = False) -> ProcessHandle:
+        if pipe_stdout:
+            return subprocess.Popen(
+                list(argv),
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        return subprocess.Popen(
+            list(argv),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
 
     def run_cmd(
         self,
@@ -187,6 +226,11 @@ class RealSystemOps:
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
+
+    def write_stdout(self, text: str) -> None:
+        stream = self._stdout if self._stdout is not None else sys.stdout
+        stream.write(text)
+        stream.flush()
 
     def emit_stderr(self, message: str) -> None:
         stream = self._stderr if self._stderr is not None else sys.stderr
@@ -478,6 +522,7 @@ def run_entrypoint(env: Mapping[str, str], ops: EntrypointOps, run_script_path: 
         str(cfg.proxy_port),
         str(cfg.ipc_timeout_secs),
         str(cfg.connect_timeout_secs),
+        str(cfg.log_level),
     ]
     try:
         ops.execvp("capsh", capsh_argv)
@@ -485,16 +530,44 @@ def run_entrypoint(env: Mapping[str, str], ops: EntrypointOps, run_script_path: 
         raise PreconditionError(f"failed to execute capsh: {exc}") from exc
 
 
+def _start_stdout_forwarder(
+    stream: _TextLineStream,
+    log_level: LogLevel,
+    ops: SupervisorOps,
+) -> threading.Thread:
+    log_filter = WarpSvcLogFilter(log_level)
+
+    def _forward_stdout() -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                if log_filter.should_emit_line(line):
+                    ops.write_stdout(line)
+        except (ValueError, OSError):
+            # Stream was closed during abnormal teardown or pipe shutdown.
+            pass
+
+    thread = threading.Thread(
+        target=_forward_stdout,
+        name="warp-svc-stdout",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
 def run_supervisor(
     port: int,
     ipc_timeout: int,
     connect_timeout: int,
     ops: SupervisorOps,
+    *,
+    log_level: LogLevel = DEFAULT_LOG_LEVEL,
 ) -> int:
     """Verify dropped privileges, run and configure warp-svc, and await clean termination."""
     validate_proxy_port(port)
     validate_positive_int("WARP_IPC_TIMEOUT_SECS", ipc_timeout)
     validate_positive_int("WARP_CONNECT_TIMEOUT_SECS", connect_timeout)
+    valid_log_level = validate_log_level(log_level)
 
     try:
         status_text = ops.read_text(PROC_SELF_STATUS)
@@ -522,48 +595,67 @@ def run_supervisor(
     prev_term = ops.register_signal(signal.SIGTERM, _on_signal)
     prev_int_registered = False
     prev_int: Any = None
+    stdout_stream: _TextLineStream | None = None
+    forwarder: threading.Thread | None = None
     try:
         prev_int = ops.register_signal(signal.SIGINT, _on_signal)
         prev_int_registered = True
 
         try:
-            proc = ops.popen_cmd([WARP_SVC_BIN])
-        except OSError as exc:
-            raise PreconditionError(f"failed to start {WARP_SVC_BIN}: {exc}") from exc
+            try:
+                proc = ops.popen_cmd([WARP_SVC_BIN], pipe_stdout=True)
+            except OSError as exc:
+                raise PreconditionError(f"failed to start {WARP_SVC_BIN}: {exc}") from exc
 
-        if (rc := _exit_if_stopping()) is not None:
-            return rc
+            stdout_stream = proc.stdout
+            if stdout_stream is not None:
+                forwarder = _start_stdout_forwarder(stdout_stream, valid_log_level, ops)
 
-        if (rc := _wait_for_ipc_socket(ops, proc, ipc_timeout, _exit_if_stopping)) is not None:
-            return rc
+            if (rc := _exit_if_stopping()) is not None:
+                return rc
 
-        state_or_rc = _query_daemon_state(ops, proc, _exit_if_stopping)
-        if isinstance(state_or_rc, int):
-            return state_or_rc
+            if (rc := _wait_for_ipc_socket(ops, proc, ipc_timeout, _exit_if_stopping)) is not None:
+                return rc
 
-        actions = decide_setup_actions(
-            state_or_rc.is_registered,
-            state_or_rc.mode_state,
-            port,
-            state_or_rc.status,
-        )
-        if (rc := _execute_setup_actions(ops, proc, actions, port, _exit_if_stopping)) is not None:
-            return rc
+            state_or_rc = _query_daemon_state(ops, proc, _exit_if_stopping)
+            if isinstance(state_or_rc, int):
+                return state_or_rc
 
-        if (rc := _wait_for_convergence(ops, proc, port, connect_timeout, _exit_if_stopping)) is not None:
-            return rc
+            actions = decide_setup_actions(
+                state_or_rc.is_registered,
+                state_or_rc.mode_state,
+                port,
+                state_or_rc.status,
+            )
+            if (rc := _execute_setup_actions(ops, proc, actions, port, _exit_if_stopping)) is not None:
+                return rc
 
-        return normalize_wait_returncode(proc.wait())
-    finally:
-        try:
-            if proc is not None and proc.poll() is None:
-                _terminate_and_wait(proc)
+            if (rc := _wait_for_convergence(ops, proc, port, connect_timeout, _exit_if_stopping)) is not None:
+                return rc
+
+            return normalize_wait_returncode(proc.wait())
         finally:
             try:
-                if prev_int_registered:
-                    ops.register_signal(signal.SIGINT, prev_int)
+                if proc is not None and proc.poll() is None:
+                    _terminate_and_wait(proc)
             finally:
-                ops.register_signal(signal.SIGTERM, prev_term)
+                if forwarder is not None:
+                    forwarder.join(timeout=_FORWARDER_JOIN_TIMEOUT_SECS)
+                # Skip close() if the timed-out forwarder thread is still alive in readline(),
+                # avoiding CPython BufferedReader lock contention when a grandchild holds the pipe FD open.
+                if stdout_stream is not None and (
+                    forwarder is None or not forwarder.is_alive()
+                ):
+                    try:
+                        stdout_stream.close()
+                    except (ValueError, OSError):
+                        pass
+    finally:
+        try:
+            if prev_int_registered:
+                ops.register_signal(signal.SIGINT, prev_int)
+        finally:
+            ops.register_signal(signal.SIGTERM, prev_term)
 
 
 def run_healthcheck(env: Mapping[str, str], ops: HealthcheckOps) -> int:

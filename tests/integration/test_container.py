@@ -4,6 +4,7 @@ from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -22,6 +23,17 @@ _PROC_STATUS_PROBE = (
     "            pass\n"
     "    raise SystemExit('warp-svc PID not found')\n"
     "print(json.dumps({'pid1': pathlib.Path('/proc/1/status').read_text(), 'svc': find_svc().read_text()}))\n"
+)
+
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]", re.ASCII)
+_TRACING_HEADER_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z"
+    r"[ \t]+(TRACE|DEBUG|INFO|WARN|ERROR)(?:[ \t]+|$)",
+    re.ASCII,
+)
+_DBUS_LOG_RE = re.compile(
+    r"(?:network_info::linux::power_notifier\b|(?<![a-z0-9])d-?bus(?![a-z0-9]))",
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -201,6 +213,32 @@ class TestContainerIntegration(unittest.TestCase):
                     return reg_id
         self.fail(f"failed to parse registration ID from {name}: {res.stdout}")
 
+    def _get_container_logs(self, name: str) -> str:
+        res = _run(["podman", "logs", name])
+        return f"{res.stdout}\n{res.stderr}"
+
+    def _assert_no_dbus_logs(self, logs: str, label: str) -> None:
+        dbus_hits = [
+            line
+            for line in logs.splitlines()
+            if _DBUS_LOG_RE.search(_ANSI_CSI_RE.sub("", line)) is not None
+        ]
+        self.assertEqual(
+            dbus_hits,
+            [],
+            msg=f"{label} unexpectedly emitted D-Bus / power_notifier logs:\n" + "\n".join(dbus_hits),
+        )
+
+    @staticmethod
+    def _tracing_levels(logs: str) -> list[str]:
+        levels: list[str] = []
+        for line in logs.splitlines():
+            clean = _ANSI_CSI_RE.sub("", line.rstrip("\r"))
+            matched = _TRACING_HEADER_RE.match(clean)
+            if matched is not None:
+                levels.append(matched.group(1))
+        return levels
+
     def test_01_preconditions_fail_fast(self) -> None:
         cases: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             (
@@ -230,6 +268,19 @@ class TestContainerIntegration(unittest.TestCase):
                     "WARP_PROXY_PORT=80",
                 ),
                 ("WARP_PROXY_PORT", "1024..=65535"),
+            ),
+            (
+                "invalid WARP_LOG_LEVEL=verbose",
+                (
+                    "--cap-drop=ALL",
+                    "--cap-add=NET_ADMIN",
+                    "--security-opt=no-new-privileges",
+                    "--sysctl",
+                    "net.ipv4.conf.all.route_localnet=1",
+                    "-e",
+                    "WARP_LOG_LEVEL=verbose",
+                ),
+                ("WARP_LOG_LEVEL", "warn"),
             ),
         )
         for label, flags, needles in cases:
@@ -327,6 +378,17 @@ class TestContainerIntegration(unittest.TestCase):
             "C1 restart host SOCKS5", f"socks5h://127.0.0.1:{host_port1_restart}"
         )
 
+        # Wait past initial Connected state so post-connect background chatter would surface if unfiltered.
+        time.sleep(4.0)
+        c1_logs = self._get_container_logs(self.c1_name)
+        self._assert_no_dbus_logs(c1_logs, "C1 default warn")
+        c1_low_levels = [lvl for lvl in self._tracing_levels(c1_logs) if lvl in ("TRACE", "DEBUG", "INFO")]
+        self.assertEqual(
+            c1_low_levels,
+            [],
+            msg=f"C1 default WARP_LOG_LEVEL=warn emitted lower-level tracing lines:\n{c1_logs}",
+        )
+
         _run(["podman", "rm", "-f", self.c1_name])
 
     def test_04_bridge_persistence_and_peer_dnat(self) -> None:
@@ -352,6 +414,8 @@ class TestContainerIntegration(unittest.TestCase):
                 "127.0.0.1::40002",
                 "-e",
                 "WARP_PROXY_PORT=40002",
+                "-e",
+                "WARP_LOG_LEVEL=debug",
                 "-v",
                 f"{self.state_dir}:/var/lib/cloudflare-warp",
                 self.image_tag,
@@ -386,6 +450,12 @@ class TestContainerIntegration(unittest.TestCase):
             ]
         )
         self.assertIn("warp=on", peer_res.stdout.splitlines(), msg=peer_res.stdout)
+
+        c2_logs = self._get_container_logs(self.c2_name)
+        self._assert_no_dbus_logs(c2_logs, "C2 WARP_LOG_LEVEL=debug")
+        c2_levels = set(self._tracing_levels(c2_logs))
+        self.assertIn("INFO", c2_levels, msg=f"C2 debug logs missing INFO lines:\n{c2_logs}")
+        self.assertIn("DEBUG", c2_levels, msg=f"C2 debug logs missing DEBUG lines:\n{c2_logs}")
 
 
 if __name__ == "__main__":

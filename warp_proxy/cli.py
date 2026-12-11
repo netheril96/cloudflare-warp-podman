@@ -6,8 +6,10 @@ import sys
 from typing import TextIO
 
 from warp_proxy.core import (
+    DEFAULT_LOG_LEVEL,
     ConfigError,
     PreconditionError,
+    parse_log_level,
     parse_positive_int,
     parse_proxy_port,
 )
@@ -44,6 +46,7 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     ops: EntrypointOps | SupervisorOps | HealthcheckOps | None = None,
+    stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     path_env: MutableMapping[str, str] | None = None,
     run_script_path: str = DEFAULT_RUN_SCRIPT_PATH,
@@ -53,7 +56,7 @@ def main(
     effective_env: Mapping[str, str] = os.environ if env is None else env
     effective_stderr: TextIO = sys.stderr if stderr is None else stderr
     effective_ops: EntrypointOps | SupervisorOps | HealthcheckOps = (
-        RealSystemOps(stderr=effective_stderr) if ops is None else ops
+        RealSystemOps(stdout=stdout, stderr=effective_stderr) if ops is None else ops
     )
 
     if not args:
@@ -83,10 +86,10 @@ def main(
                     )
                 run_entrypoint(effective_env, effective_ops, run_script_path)
             case "run":
-                if len(rest) != 3:
+                if len(rest) not in (3, 4):
                     _write_error(
                         effective_stderr,
-                        "warp-run: expected <port> <ipc_timeout_secs> <connect_timeout_secs>",
+                        "warp-run: expected <port> <ipc_timeout_secs> <connect_timeout_secs> [log_level]",
                     )
                     return 1
                 if not isinstance(effective_ops, SupervisorOps):
@@ -96,7 +99,14 @@ def main(
                 port = parse_proxy_port(rest[0])
                 ipc_timeout = parse_positive_int("WARP_IPC_TIMEOUT_SECS", rest[1])
                 connect_timeout = parse_positive_int("WARP_CONNECT_TIMEOUT_SECS", rest[2])
-                return run_supervisor(port, ipc_timeout, connect_timeout, effective_ops)
+                log_level = parse_log_level(rest[3]) if len(rest) == 4 else DEFAULT_LOG_LEVEL
+                return run_supervisor(
+                    port,
+                    ipc_timeout,
+                    connect_timeout,
+                    effective_ops,
+                    log_level=log_level,
+                )
             case "healthcheck":
                 if rest:
                     _write_error(

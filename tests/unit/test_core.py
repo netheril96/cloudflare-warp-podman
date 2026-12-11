@@ -8,23 +8,29 @@ import unittest
 from typing import Any, cast
 
 from warp_proxy.core import (
+    DEFAULT_LOG_LEVEL,
     Action,
     ConfigError,
+    LogLevel,
     ModeState,
     NonProxyMode,
     PreconditionError,
     RuntimeConfig,
     UnknownMode,
     WarpProxyMode,
+    WarpSvcLogFilter,
+    _is_dbus_log,
     build_nft_ruleset,
     decide_setup_actions,
     has_loopback_listener,
     normalize_wait_returncode,
     parse_config_from_env,
+    parse_log_level,
     parse_positive_int,
     parse_proxy_port,
     parse_warp_mode_port,
     parse_warp_status,
+    validate_log_level,
     validate_positive_int,
     validate_proxy_port,
     verify_dropped_privileges_text,
@@ -218,12 +224,91 @@ class TestIntegerValidators(unittest.TestCase):
             validate_positive_int("WARP_IPC_TIMEOUT_SECS", cast(Any, "15"))
 
 
+class TestParseLogLevel(unittest.TestCase):
+    def test_valid_levels_and_case_insensitivity(self) -> None:
+        self.assertEqual(DEFAULT_LOG_LEVEL, LogLevel.WARN)
+        cases = (
+            ("trace", LogLevel.TRACE),
+            ("TRACE", LogLevel.TRACE),
+            ("TrAcE", LogLevel.TRACE),
+            ("debug", LogLevel.DEBUG),
+            ("Debug", LogLevel.DEBUG),
+            ("info", LogLevel.INFO),
+            ("INFO", LogLevel.INFO),
+            ("warn", LogLevel.WARN),
+            ("WARN", LogLevel.WARN),
+            ("error", LogLevel.ERROR),
+            ("Error", LogLevel.ERROR),
+            ("off", LogLevel.OFF),
+            ("OFF", LogLevel.OFF),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                parsed = parse_log_level(raw)
+                self.assertEqual(parsed, expected)
+                self.assertEqual(str(parsed), expected.value)
+
+    def test_rejects_invalid_values(self) -> None:
+        bad_values: tuple[object, ...] = (
+            "",
+            " ",
+            " warn",
+            "warn ",
+            "warn\t",
+            "warn foo",
+            "warn\n",
+            "warn\r\n",
+            "verbose",
+            "warning",
+            "err",
+            "fatal",
+            "none",
+            "0",
+            "\u0130nfo",
+            "wa\u0433n",
+            "d\u0435bug",
+            "war\u212a",
+            "warn\u00a0",
+            None,
+            123,
+        )
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigError) as ctx:
+                    parse_log_level(cast(Any, bad))
+                msg = str(ctx.exception)
+                self.assertIn("WARP_LOG_LEVEL", msg)
+                for level in LogLevel:
+                    self.assertIn(level.value, msg)
+
+    def test_validate_log_level_direct(self) -> None:
+        for level in LogLevel:
+            with self.subTest(level=level):
+                self.assertIs(validate_log_level(level), level)
+        self.assertEqual(validate_log_level("DEBUG"), LogLevel.DEBUG)
+        self.assertEqual(validate_log_level("warn"), LogLevel.WARN)
+
+        for bad in ("verbose", "", "warn\n", cast(Any, None), cast(Any, 123), cast(Any, True)):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigError) as ctx:
+                    validate_log_level(bad)
+                self.assertIn("WARP_LOG_LEVEL", str(ctx.exception))
+
+
 class TestParseConfigFromEnv(unittest.TestCase):
     def test_defaults(self) -> None:
+        cfg = parse_config_from_env({})
         self.assertEqual(
-            parse_config_from_env({}),
-            RuntimeConfig(proxy_port=40000, ipc_timeout_secs=15, connect_timeout_secs=30),
+            cfg,
+            RuntimeConfig(
+                proxy_port=40000,
+                ipc_timeout_secs=15,
+                connect_timeout_secs=30,
+                log_level=LogLevel.WARN,
+            ),
         )
+        # Existing 3-arg RuntimeConfig construction remains compatible via default log_level.
+        self.assertEqual(cfg, RuntimeConfig(40000, 15, 30))
 
     def test_explicit_overrides(self) -> None:
         cfg = parse_config_from_env(
@@ -231,19 +316,35 @@ class TestParseConfigFromEnv(unittest.TestCase):
                 "WARP_PROXY_PORT": "40002",
                 "WARP_IPC_TIMEOUT_SECS": "5",
                 "WARP_CONNECT_TIMEOUT_SECS": "60",
+                "WARP_LOG_LEVEL": "DEBUG",
             }
         )
         self.assertEqual(
             cfg,
-            RuntimeConfig(proxy_port=40002, ipc_timeout_secs=5, connect_timeout_secs=60),
+            RuntimeConfig(
+                proxy_port=40002,
+                ipc_timeout_secs=5,
+                connect_timeout_secs=60,
+                log_level=LogLevel.DEBUG,
+            ),
         )
+        self.assertEqual(parse_config_from_env({"WARP_LOG_LEVEL": "off"}).log_level, LogLevel.OFF)
 
-    def test_explicit_empty_strings_fail(self) -> None:
-        for key in ("WARP_PROXY_PORT", "WARP_IPC_TIMEOUT_SECS", "WARP_CONNECT_TIMEOUT_SECS"):
+    def test_explicit_empty_strings_and_bad_log_level_fail(self) -> None:
+        for key in (
+            "WARP_PROXY_PORT",
+            "WARP_IPC_TIMEOUT_SECS",
+            "WARP_CONNECT_TIMEOUT_SECS",
+            "WARP_LOG_LEVEL",
+        ):
             with self.subTest(key=key):
                 with self.assertRaises(ConfigError) as ctx:
                     parse_config_from_env({key: ""})
                 self.assertIn(key, str(ctx.exception))
+
+        with self.assertRaises(ConfigError) as ctx_bad:
+            parse_config_from_env({"WARP_LOG_LEVEL": "verbose"})
+        self.assertIn("WARP_LOG_LEVEL", str(ctx_bad.exception))
 
 
 class TestBuildNftRuleset(unittest.TestCase):
@@ -580,6 +681,200 @@ class TestNormalizeWaitReturncode(unittest.TestCase):
             normalize_wait_returncode(True)
         with self.assertRaises(TypeError):
             normalize_wait_returncode(cast(Any, "0"))
+
+
+class TestWarpSvcLogFilter(unittest.TestCase):
+    def test_is_dbus_log_matching(self) -> None:
+        positive_cases = (
+            "Initializing dbus connection",
+            "dbus connection failed: No such file or directory",
+            "D-Bus error: org.freedesktop.DBus.Error.FileNotFound",
+            "Failed to open /run/dbus/system_bus_socket",
+            "network_info::linux::power_notifier: failed to subscribe",
+            "network_info::linux::power_notifier",
+            "systemd-dbus helper error",
+            "DBUS_SYSTEM_BUS_ADDRESS unset",
+        )
+        for text in positive_cases:
+            with self.subTest(positive=text):
+                self.assertTrue(_is_dbus_log(text))
+
+        negative_cases = (
+            "warp::bus: Initializing actor bus",
+            "actor bus started cleanly",
+            "modbus timeout on tcp",
+            "cloudbus ready",
+            "dbus1 device",
+            "adbus service",
+            "network_info::linux::power_notifier_helper",
+        )
+        for text in negative_cases:
+            with self.subTest(negative=text):
+                self.assertFalse(_is_dbus_log(text))
+
+    def test_level_threshold_matrix_and_constructor_validation(self) -> None:
+        default_filter = WarpSvcLogFilter()
+        self.assertEqual(default_filter.min_level, LogLevel.WARN)
+
+        with self.assertRaises(ConfigError):
+            WarpSvcLogFilter(cast(Any, "verbose"))
+
+        ordered_levels = ("TRACE", "DEBUG", "INFO", "WARN", "ERROR")
+        thresholds = (
+            (LogLevel.TRACE, 0),
+            (LogLevel.DEBUG, 1),
+            (LogLevel.INFO, 2),
+            (LogLevel.WARN, 3),
+            (LogLevel.ERROR, 4),
+            (LogLevel.OFF, 99),
+        )
+        for min_level, min_idx in thresholds:
+            log_filter = WarpSvcLogFilter(min_level)
+            for idx, line_level in enumerate(ordered_levels):
+                line = f"2026-04-10T12:00:00.123456Z  {line_level} warp::core: msg\n"
+                with self.subTest(min_level=min_level, line_level=line_level):
+                    self.assertEqual(log_filter.should_emit_line(line), idx >= min_idx)
+
+    def test_real_multiline_route_change_and_actor_bus_fixtures(self) -> None:
+        lines = [
+            "2026-04-10T01:02:03.100000Z  INFO warp::bus: Initializing actor bus\n",
+            "2026-04-10T01:02:03.200000Z DEBUG route-change: Routes changed:\n",
+            "NewNeighbour; Destination: fe80::1;\n",
+            "DeleteRoute; Destination: 10.0.0.0/8;\n",
+            "2026-04-10T01:02:04.300000Z  WARN warp::tunnel: Network degraded:\n",
+            "  loss_percent: 5.46\n",
+            "2026-04-10T01:02:05Z ERROR warp::dns: Lookup failed\n",
+        ]
+        snapshot = list(lines)
+
+        warn_filter = WarpSvcLogFilter(LogLevel.WARN)
+        warn_kept = [line for line in lines if warn_filter.should_emit_line(line)]
+        self.assertEqual(
+            warn_kept,
+            [
+                "2026-04-10T01:02:04.300000Z  WARN warp::tunnel: Network degraded:\n",
+                "  loss_percent: 5.46\n",
+                "2026-04-10T01:02:05Z ERROR warp::dns: Lookup failed\n",
+            ],
+        )
+
+        info_filter = WarpSvcLogFilter(LogLevel.INFO)
+        info_kept = [line for line in lines if info_filter.should_emit_line(line)]
+        self.assertEqual(
+            info_kept,
+            [
+                "2026-04-10T01:02:03.100000Z  INFO warp::bus: Initializing actor bus\n",
+                "2026-04-10T01:02:04.300000Z  WARN warp::tunnel: Network degraded:\n",
+                "  loss_percent: 5.46\n",
+                "2026-04-10T01:02:05Z ERROR warp::dns: Lookup failed\n",
+            ],
+        )
+
+        debug_filter = WarpSvcLogFilter(LogLevel.DEBUG)
+        debug_kept = [line for line in lines if debug_filter.should_emit_line(line)]
+        self.assertEqual(debug_kept, lines)
+        self.assertEqual(lines, snapshot)
+
+    def test_dbus_suppressed_at_all_levels_including_multiline(self) -> None:
+        dbus_lines = (
+            "2026-04-10T01:02:03.123456Z TRACE warp::dbus: Initializing dbus connection\n",
+            "2026-04-10T01:02:03.123456Z DEBUG warp_svc: dbus connection failed: ENOENT\n",
+            "2026-04-10T01:02:03.123456Z  INFO warp_svc: D-Bus error occurred\n",
+            "2026-04-10T01:02:03.123456Z  WARN warp_svc: Cannot open /run/dbus/system_bus_socket\n",
+            "2026-04-10T01:02:03.123456Z ERROR network_info::linux::power_notifier: Failed to watch power events\n",
+            "  Caused by: socket missing\n",
+        )
+        for level in LogLevel:
+            with self.subTest(level=level):
+                log_filter = WarpSvcLogFilter(level)
+                kept = [line for line in dbus_lines if log_filter.should_emit_line(line)]
+                self.assertEqual(kept, [])
+
+    def test_kept_multiline_event_suppresses_dbus_continuations_only(self) -> None:
+        lines = [
+            "2026-04-10T01:02:03.123456Z  WARN warp::startup: Daemon initialized with warnings:\n",
+            "  unrelated detail before\n",
+            "  dbus connection failed: No such file or directory\n",
+            "  D-Bus error: org.freedesktop.DBus.Error.FileNotFound\n",
+            "  socket: /run/dbus/system_bus_socket\n",
+            "  source: network_info::linux::power_notifier\n",
+            "  warp::bus actor detail after\n",
+            "2026-04-10T01:02:04.000000Z ERROR warp::net: Unrelated error:\n",
+            "  keep this error detail\n",
+        ]
+        expected_kept = [
+            "2026-04-10T01:02:03.123456Z  WARN warp::startup: Daemon initialized with warnings:\n",
+            "  unrelated detail before\n",
+            "  warp::bus actor detail after\n",
+            "2026-04-10T01:02:04.000000Z ERROR warp::net: Unrelated error:\n",
+            "  keep this error detail\n",
+        ]
+        for level in (LogLevel.TRACE, LogLevel.DEBUG, LogLevel.INFO, LogLevel.WARN):
+            with self.subTest(level=level):
+                log_filter = WarpSvcLogFilter(level)
+                kept = [line for line in lines if log_filter.should_emit_line(line)]
+                self.assertEqual(kept, expected_kept)
+
+        # At OFF, nothing is emitted.
+        off_filter = WarpSvcLogFilter(LogLevel.OFF)
+        self.assertEqual([line for line in lines if off_filter.should_emit_line(line)], [])
+
+    def test_pre_header_raw_lines_and_off_mode(self) -> None:
+        # Before first tracing header, non-D-Bus lines pass while D-Bus lines are suppressed.
+        for level in (LogLevel.TRACE, LogLevel.DEBUG, LogLevel.INFO, LogLevel.WARN, LogLevel.ERROR):
+            with self.subTest(level=level):
+                log_filter = WarpSvcLogFilter(level)
+                self.assertFalse(log_filter.should_emit_line("Initializing dbus connection\n"))
+                self.assertFalse(
+                    log_filter.should_emit_line("network_info::linux::power_notifier: failed\n")
+                )
+                self.assertTrue(log_filter.should_emit_line("Starting warp-svc...\n"))
+                # After an ERROR header, non-header lines inherit True.
+                self.assertTrue(
+                    log_filter.should_emit_line("2026-04-10T01:02:03Z ERROR warp::boot: failed:\n")
+                )
+                self.assertTrue(log_filter.should_emit_line("  raw detail line\n"))
+
+        # LogLevel.OFF drops every line (raw, headers, continuations).
+        off_filter = WarpSvcLogFilter(LogLevel.OFF)
+        for line in (
+            "Starting warp-svc...\n",
+            "2026-04-10T01:02:03Z ERROR warp::boot: failed\n",
+            "  detail\n",
+        ):
+            self.assertFalse(off_filter.should_emit_line(line))
+
+    def test_ansi_csi_crlf_and_non_header_edge_cases(self) -> None:
+        warn_filter = WarpSvcLogFilter(LogLevel.WARN)
+        # ANSI color escapes wrapping timestamp/level + CRLF.
+        self.assertTrue(
+            warn_filter.should_emit_line(
+                "\x1b[2m2026-04-10T01:02:03.123456Z\x1b[0m \x1b[33m WARN\x1b[0m warp::net: degraded\r\n"
+            )
+        )
+        # ANSI wrapping dbus in ERROR header is still detected and suppressed.
+        self.assertFalse(
+            warn_filter.should_emit_line(
+                "\x1b[2m2026-04-10T01:02:03Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[31mdbus\x1b[0m failed\r\n"
+            )
+        )
+        # Header with no body and no trailing newline.
+        self.assertTrue(warn_filter.should_emit_line("2026-04-10T01:02:03Z WARN"))
+        self.assertTrue(warn_filter.should_emit_line("2026-04-10T01:02:03Z\tWARN\t"))
+
+        # Non-header lines after a suppressed INFO header inherit False instead of parsing as headers.
+        info_suppressed = WarpSvcLogFilter(LogLevel.WARN)
+        self.assertFalse(info_suppressed.should_emit_line("2026-04-10T01:02:03Z INFO ok\n"))
+        non_headers = (
+            "  2026-04-10T01:02:03Z ERROR indented\n",
+            "2026-04-10T01:02:03Z WARNING not-canonical\n",
+            "2026-04-10T01:02:03Z ERRORnospace\n",
+            "2026-04-10 01:02:03Z ERROR missing-T\n",
+            "2026-04-10T01:02:03.Z ERROR empty-frac\n",
+        )
+        for line in non_headers:
+            with self.subTest(non_header=line):
+                self.assertFalse(info_suppressed.should_emit_line(line))
 
 
 if __name__ == "__main__":

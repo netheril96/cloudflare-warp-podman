@@ -6,10 +6,12 @@ from pathlib import Path
 import signal
 import sys
 import tempfile
+import threading
 import unittest
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
+from unittest.mock import patch
 
-from warp_proxy.core import ConfigError, PreconditionError
+from warp_proxy.core import ConfigError, LogLevel, PreconditionError
 from warp_proxy.runtime import (
     PROC_ROUTE_LOCALNET,
     PROC_SELF_STATUS,
@@ -19,6 +21,7 @@ from warp_proxy.runtime import (
     WARP_SVC_BIN,
     CommandResult,
     RealSystemOps,
+    _TextLineStream,
     run_entrypoint,
     run_healthcheck,
     run_supervisor,
@@ -101,13 +104,15 @@ class FakeEntrypointOps:
 
 
 class FakeProcessHandle:
-    """Fake child ProcessHandle supporting premature exit, signals, and RAII checks."""
+    """Fake child ProcessHandle supporting stdout streaming, premature exit, signals, and RAII checks."""
 
     def __init__(
         self,
         *,
         terminate_rc: int = -15,
         final_rc: int = 0,
+        stdout_lines: Sequence[str] | None = (),
+        stdout_stream: _TextLineStream | None = None,
         on_wait: Callable[["FakeProcessHandle"], None] | None = None,
         raise_on_terminate: OSError | None = None,
     ) -> None:
@@ -118,6 +123,18 @@ class FakeProcessHandle:
         self.raise_on_terminate = raise_on_terminate
         self.terminated = False
         self.wait_calls = 0
+        self.string_io: io.StringIO | None = None
+        if stdout_stream is not None:
+            self._stdout: _TextLineStream | None = stdout_stream
+        elif stdout_lines is not None:
+            self.string_io = io.StringIO("".join(stdout_lines))
+            self._stdout = self.string_io
+        else:
+            self._stdout = None
+
+    @property
+    def stdout(self) -> _TextLineStream | None:
+        return self._stdout
 
     def poll(self) -> int | None:
         return self.returncode
@@ -162,8 +179,9 @@ class FakeSupervisorOps:
 
         self.now = 0.0
         self.sleep_calls: list[float] = []
-        self.popen_calls: list[list[str]] = []
+        self.popen_calls: list[tuple[list[str], bool]] = []
         self.cmd_calls: list[tuple[list[str], bool]] = []
+        self.stdout_writes: list[str] = []
         self.stderr_messages: list[str] = []
         self._socket_idx = 0
 
@@ -174,6 +192,10 @@ class FakeSupervisorOps:
             signal.SIGINT: self.orig_int,
         }
         self.signal_registrations: list[tuple[int, Any]] = []
+
+    @property
+    def stdout_output(self) -> str:
+        return "".join(self.stdout_writes)
 
     def read_text(self, path: str) -> str:
         if path != PROC_SELF_STATUS:
@@ -192,8 +214,8 @@ class FakeSupervisorOps:
             return self.socket_checks[idx]
         return self.socket_checks[-1]
 
-    def popen_cmd(self, argv: Sequence[str]) -> FakeProcessHandle:
-        self.popen_calls.append(list(argv))
+    def popen_cmd(self, argv: Sequence[str], *, pipe_stdout: bool = False) -> FakeProcessHandle:
+        self.popen_calls.append((list(argv), pipe_stdout))
         if self.popen_error is not None:
             raise self.popen_error
         if self.on_popen is not None:
@@ -230,6 +252,9 @@ class FakeSupervisorOps:
     def sleep(self, seconds: float) -> None:
         self.sleep_calls.append(seconds)
         self.now += seconds
+
+    def write_stdout(self, text: str) -> None:
+        self.stdout_writes.append(text)
 
     def emit_stderr(self, message: str) -> None:
         self.stderr_messages.append(message)
@@ -300,9 +325,24 @@ class TestRunEntrypoint(unittest.TestCase):
                     "40002",
                     "10",
                     "45",
+                    "warn",
                 ],
             ),
         )
+
+        # Explicit WARP_LOG_LEVEL override propagates in normalized lowercase form.
+        ops_debug = FakeEntrypointOps(
+            executable="/usr/bin/python3.13",
+            files={PROC_ROUTE_LOCALNET: "1\n"},
+        )
+        with self.assertRaises(ExecvpInvoked):
+            run_entrypoint(
+                {"WARP_LOG_LEVEL": "DEBUG"},
+                ops_debug,
+                "/usr/local/lib/warp/warp-run",
+            )
+        assert ops_debug.execvp_call is not None
+        self.assertEqual(ops_debug.execvp_call[1][-4:], ["40000", "15", "30", "debug"])
 
     def test_fails_on_missing_or_zero_route_localnet(self) -> None:
         for files, expected_got in (
@@ -387,6 +427,13 @@ class TestRunSupervisor(unittest.TestCase):
                     run_supervisor(*bad_args, ops)
                 self.assertEqual(ops.popen_calls, [])
 
+        for bad_level in ("verbose", "", 123):
+            with self.subTest(bad_level=bad_level):
+                with self.assertRaises(ConfigError) as ctx:
+                    run_supervisor(40000, 15, 30, ops, log_level=cast(Any, bad_level))
+                self.assertIn("WARP_LOG_LEVEL", str(ctx.exception))
+                self.assertEqual(ops.popen_calls, [])
+
         bad_priv_ops = FakeSupervisorOps(status_text="NoNewPrivs:\t0\nCapEff:\t0000000000000000\nCapPrm:\t0000000000000000\n")
         with self.assertRaises(PreconditionError):
             run_supervisor(40000, 15, 30, bad_priv_ops)
@@ -430,7 +477,7 @@ class TestRunSupervisor(unittest.TestCase):
         rc = run_supervisor(40000, 15, 30, ops)
 
         self.assertEqual(rc, 0)
-        self.assertEqual(ops.popen_calls, [[WARP_SVC_BIN]])
+        self.assertEqual(ops.popen_calls, [([WARP_SVC_BIN], True)])
         self.assertEqual(ops.sleep_calls, [0.1, 0.1])
         self.assertEqual(
             [cmd for cmd, _ in ops.cmd_calls],
@@ -846,6 +893,182 @@ class TestRunSupervisor(unittest.TestCase):
         self.assertEqual(run_supervisor(40000, 15, 30, ops_wait), 143)
         self._assert_signals_restored(ops_wait)
 
+    def test_stdout_filtering_levels_and_dbus_suppression(self) -> None:
+        def healthy_handler(cmd: list[str], _m: bool) -> CommandResult:
+            if cmd[-2:] == ["--json", "status"]:
+                return CommandResult(0, '{"status":"Connected"}', "")
+            if cmd[-2:] == ["registration", "show"]:
+                return CommandResult(0, "ID: 1", "")
+            if cmd[-2:] == ["settings", "list"]:
+                return CommandResult(0, "Mode: WarpProxy on port 40000\n", "")
+            return CommandResult(0, "LISTEN 0 128 127.0.0.1:40000 0.0.0.0:*\n", "")
+
+        sample_lines = (
+            "Initializing dbus connection\n",
+            "2026-04-10T01:02:03.100000Z  INFO warp::bus: Initializing actor bus\n",
+            "2026-04-10T01:02:03.200000Z DEBUG route-change: Routes changed:\n",
+            "NewNeighbour; Destination: fe80::1;\n",
+            "2026-04-10T01:02:03.300000Z  WARN network_info::linux::power_notifier: init failed\n",
+            "  Caused by: dbus socket missing\n",
+            "2026-04-10T01:02:03.400000Z ERROR warp_svc: D-Bus error on /run/dbus/system_bus_socket\n",
+            "2026-04-10T01:02:03.500000Z  WARN warp::tunnel: Degraded:\n",
+            "  loss_percent=2.0\n",
+            "2026-04-10T01:02:04Z ERROR warp::core: Fatal error\n",
+        )
+
+        # Default LogLevel.WARN keeps WARN/ERROR non-dbus lines and drops DEBUG/INFO/D-Bus.
+        proc_warn = FakeProcessHandle(stdout_lines=sample_lines)
+        ops_warn = FakeSupervisorOps(proc=proc_warn, cmd_handler=healthy_handler)
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_warn), 0)
+        assert proc_warn.string_io is not None
+        self.assertTrue(proc_warn.string_io.closed)
+        self.assertEqual(
+            ops_warn.stdout_output,
+            (
+                "2026-04-10T01:02:03.500000Z  WARN warp::tunnel: Degraded:\n"
+                "  loss_percent=2.0\n"
+                "2026-04-10T01:02:04Z ERROR warp::core: Fatal error\n"
+            ),
+        )
+
+        # LogLevel.DEBUG emits INFO + DEBUG (including actor bus and route-change) while STILL dropping D-Bus.
+        proc_dbg = FakeProcessHandle(stdout_lines=sample_lines)
+        ops_dbg = FakeSupervisorOps(proc=proc_dbg, cmd_handler=healthy_handler)
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_dbg, log_level=LogLevel.DEBUG), 0)
+        self.assertEqual(
+            ops_dbg.stdout_output,
+            (
+                "2026-04-10T01:02:03.100000Z  INFO warp::bus: Initializing actor bus\n"
+                "2026-04-10T01:02:03.200000Z DEBUG route-change: Routes changed:\n"
+                "NewNeighbour; Destination: fe80::1;\n"
+                "2026-04-10T01:02:03.500000Z  WARN warp::tunnel: Degraded:\n"
+                "  loss_percent=2.0\n"
+                "2026-04-10T01:02:04Z ERROR warp::core: Fatal error\n"
+            ),
+        )
+
+        # LogLevel.OFF suppresses everything.
+        proc_off = FakeProcessHandle(stdout_lines=sample_lines)
+        ops_off = FakeSupervisorOps(proc=proc_off, cmd_handler=healthy_handler)
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_off, log_level=LogLevel.OFF), 0)
+        self.assertEqual(ops_off.stdout_output, "")
+
+        # proc.stdout is None is handled safely.
+        proc_none = FakeProcessHandle(stdout_lines=None)
+        ops_none = FakeSupervisorOps(proc=proc_none, cmd_handler=healthy_handler)
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_none), 0)
+        self.assertEqual(ops_none.stdout_output, "")
+
+    def test_stdout_flushed_on_error_sigterm_and_abnormal_stream_teardown(self) -> None:
+        # 1. Premature PreconditionError (IPC timeout) still joins forwarder and flushes WARN line.
+        proc_err = FakeProcessHandle(
+            stdout_lines=(
+                "2026-04-10T01:02:03Z DEBUG ignored\n",
+                "2026-04-10T01:02:04Z  WARN warp::boot: early warning\n",
+            )
+        )
+        ops_err = FakeSupervisorOps(proc=proc_err, socket_checks=(False,))
+        with self.assertRaises(PreconditionError):
+            run_supervisor(40000, 1, 30, ops_err)
+        assert proc_err.string_io is not None
+        self.assertTrue(proc_err.string_io.closed)
+        self.assertEqual(ops_err.stdout_output, "2026-04-10T01:02:04Z  WARN warp::boot: early warning\n")
+        self._assert_signals_restored(ops_err)
+
+        # 2. SIGTERM path (_exit_if_stopping) flushes logs before returning exit code 143.
+        proc_sig = FakeProcessHandle(
+            terminate_rc=-15,
+            stdout_lines=(
+                "2026-04-10T01:02:03Z  INFO ignored\n",
+                "2026-04-10T01:02:04Z ERROR warp::net: shutting down\n",
+            ),
+        )
+        ops_sig = FakeSupervisorOps(
+            proc=proc_sig,
+            on_popen=lambda o: o.send_signal(signal.SIGTERM),
+        )
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_sig), 143)
+        assert proc_sig.string_io is not None
+        self.assertTrue(proc_sig.string_io.closed)
+        self.assertEqual(ops_sig.stdout_output, "2026-04-10T01:02:04Z ERROR warp::net: shutting down\n")
+        self._assert_signals_restored(ops_sig)
+
+        # 3. ValueError/OSError raised from stream.readline() during abnormal teardown is swallowed cleanly.
+        def healthy_handler(cmd: list[str], _m: bool) -> CommandResult:
+            if cmd[-2:] == ["--json", "status"]:
+                return CommandResult(0, '{"status":"Connected"}', "")
+            if cmd[-2:] == ["registration", "show"]:
+                return CommandResult(0, "ID: 1", "")
+            if cmd[-2:] == ["settings", "list"]:
+                return CommandResult(0, "Mode: WarpProxy on port 40000\n", "")
+            return CommandResult(0, "LISTEN 0 128 127.0.0.1:40000 0.0.0.0:*\n", "")
+
+        class _ClosedStream:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.closed = False
+
+            def readline(self) -> str:
+                self.calls += 1
+                if self.calls == 1:
+                    return "2026-04-10T01:02:04Z  WARN warp::boot: first\n"
+                raise ValueError("I/O operation on closed file")
+
+            def close(self) -> None:
+                self.closed = True
+
+        bad_stream = _ClosedStream()
+        ops_closed = FakeSupervisorOps(
+            proc=FakeProcessHandle(stdout_stream=bad_stream),
+            cmd_handler=healthy_handler,
+        )
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_closed), 0)
+        self.assertTrue(bad_stream.closed)
+        self.assertEqual(ops_closed.stdout_output, "2026-04-10T01:02:04Z  WARN warp::boot: first\n")
+
+        # 3b. OSError raised by stream.close() during teardown is also swallowed cleanly.
+        class _CloseErrorStream:
+            def readline(self) -> str:
+                return ""
+
+            def close(self) -> None:
+                raise OSError("EBADF")
+
+        ops_close_err = FakeSupervisorOps(
+            proc=FakeProcessHandle(stdout_stream=_CloseErrorStream()),
+            cmd_handler=healthy_handler,
+        )
+        self.assertEqual(run_supervisor(40000, 15, 30, ops_close_err), 0)
+
+        # 4. If forwarder thread stays alive past join timeout, close() is NOT called.
+        release = threading.Event()
+        entered = threading.Event()
+
+        class _HungStream:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def readline(self) -> str:
+                entered.set()
+                release.wait(timeout=2.0)
+                return ""
+
+            def close(self) -> None:
+                self.closed = True
+
+        hung_stream = _HungStream()
+        ops_hung = FakeSupervisorOps(
+            proc=FakeProcessHandle(stdout_stream=hung_stream),
+            cmd_handler=healthy_handler,
+        )
+        try:
+            with patch("warp_proxy.runtime._FORWARDER_JOIN_TIMEOUT_SECS", 0.01):
+                self.assertEqual(run_supervisor(40000, 15, 30, ops_hung), 0)
+            self.assertTrue(entered.is_set())
+            self.assertFalse(hung_stream.closed)
+        finally:
+            release.set()
+
 
 class TestRunHealthcheck(unittest.TestCase):
     def test_healthy_default_and_custom_port(self) -> None:
@@ -928,9 +1151,14 @@ class TestRunHealthcheck(unittest.TestCase):
 
 class TestRealSystemOps(unittest.TestCase):
     def test_basic_system_collaborators(self) -> None:
+        stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
-        ops = RealSystemOps(stderr=stderr_buf)
+        ops = RealSystemOps(stdout=stdout_buf, stderr=stderr_buf)
         self.assertEqual(ops.executable, sys.executable)
+
+        ops.write_stdout("line1\n")
+        ops.write_stdout("line2")
+        self.assertEqual(stdout_buf.getvalue(), "line1\nline2")
 
         ops.emit_stderr("hello")
         self.assertEqual(stderr_buf.getvalue(), "hello\n")
@@ -969,8 +1197,20 @@ class TestRealSystemOps(unittest.TestCase):
         self.assertIn("err", res_merged.stdout)
         self.assertEqual(res_merged.stderr, "")
 
-        proc = ops.popen_cmd([sys.executable, "-c", "import sys; sys.exit(0)"])
-        self.assertEqual(proc.wait(), 0)
+        proc_unpiped = ops.popen_cmd([sys.executable, "-c", "import sys; sys.exit(0)"])
+        self.assertIsNone(proc_unpiped.stdout)
+        self.assertEqual(proc_unpiped.wait(), 0)
+
+        proc_piped = ops.popen_cmd(
+            [sys.executable, "-c", "import sys; print('piped-line'); sys.exit(0)"],
+            pipe_stdout=True,
+        )
+        self.assertIsNotNone(proc_piped.stdout)
+        assert proc_piped.stdout is not None
+        self.assertEqual(proc_piped.stdout.readline(), "piped-line\n")
+        self.assertEqual(proc_piped.stdout.readline(), "")
+        proc_piped.stdout.close()
+        self.assertEqual(proc_piped.wait(), 0)
 
 
 if __name__ == "__main__":
